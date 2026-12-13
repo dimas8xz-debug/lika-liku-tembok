@@ -1,9 +1,10 @@
-// Game state and simulation for Lika Liku Tembok. The world owns the current island maze,
-// the explorer, the fog (explored memory plus the lit circle around the player), the run
-// clock, the step counter and the treasure tally. Rendering reads this state; input feeds
-// it one fixed step at a time. Screens: title, play, pause, win.
+// Game state and simulation. The world owns the island maze, the explorer, the fog
+// (explored memory + lit circle), the run clock, steps and treasure. Rendering (3D
+// scene + 2D HUD overlay) only reads this state; input feeds fixed steps.
+// Screens: title, play, pause, win. localStorage key matches the 2D edition so
+// progress carries over.
 
-import { LEVELS, PLAYER_RADIUS, SPRINT_SPEED, VIEW_RADIUS, WALK_SPEED } from './config.js';
+import { FOG_VIEW_RADIUS, LEVELS, PLAYER_RADIUS, SPRINT_SPEED, VIEW_RADIUS, WALK_SPEED } from './config.js';
 import { cellCentre, findPath, generateMaze } from './maze.js';
 import { makeRng } from './random.js';
 
@@ -16,18 +17,23 @@ const BEST_KEY = 'lika-liku-tembok-best-v1';
 
 export function loadBest() {
   try {
-    return JSON.parse(localStorage.getItem(BEST_KEY) || '{}');
+    const parsed = JSON.parse(localStorage.getItem(BEST_KEY) || '{}');
+    if (parsed && typeof parsed === 'object' && parsed._v !== 2) {
+      const remap = { 0: 0, 1: 2, 2: 4, 3: 6, 4: 9 };
+      const migrated = { _v: 2 };
+      for (const [from, to] of Object.entries(remap)) {
+        if (parsed[from]) migrated[String(to)] = parsed[from];
+      }
+      return migrated;
+    }
+    return parsed && typeof parsed === 'object' ? parsed : { _v: 2 };
   } catch {
-    return {};
+    return { _v: 2 };
   }
 }
 
 function saveBest(best) {
-  try {
-    localStorage.setItem(BEST_KEY, JSON.stringify(best));
-  } catch {
-    // Private mode or file:// without storage: best times simply do not persist.
-  }
+  try { localStorage.setItem(BEST_KEY, JSON.stringify(best)); } catch { /* private mode */ }
 }
 
 export class World {
@@ -36,9 +42,9 @@ export class World {
     this.best = loadBest();
     this.screen = SCREEN_TITLE;
     this.levelIndex = 0;
-    this.time = 0; // wall-clock animation time, always advancing
-    this.events = []; // sound cues queued for main.js: 'coin' | 'gem' | 'win' | 'bump' | 'step'
-    this.loadLevel(2); // a handsome mid-size island behind the title screen
+    this.time = 0;
+    this.events = [];
+    this.loadLevel(4); // handsome mid-size island behind the title
     this.screen = SCREEN_TITLE;
     this.fogEnabled = false;
   }
@@ -55,29 +61,26 @@ export class World {
     this.maze = generateMaze(level.cols, level.rows, makeRng(this.seedFor(levelIndex)), level.coins, level.gems);
     const start = cellCentre(this.maze.start);
     this.player = {
-      x: start.x,
-      y: start.y,
-      vx: 0,
-      vy: 0,
-      facing: 1, // 1 right, -1 left
-      walkCycle: 0,
-      moving: false,
-      cellX: this.maze.start.x,
-      cellY: this.maze.start.y,
+      x: start.x, y: start.y, vx: 0, vy: 0,
+      heading: -Math.PI / 2, // facing north (toward -y) at spawn
+      walkCycle: 0, moving: false, speedNow: 0,
+      cellX: this.maze.start.x, cellY: this.maze.start.y,
     };
-    this.camera = { x: start.x, y: start.y };
     this.runTime = 0;
-    this.started = false; // the clock starts on the first step
+    this.started = false;
     this.steps = 0;
+    this.bumps = 0;
+    this.viewRadius = level.challenge.type === 'fog' ? FOG_VIEW_RADIUS : VIEW_RADIUS;
+    this.challengeDone = false;
     this.coinsGot = 0;
     this.gemsGot = 0;
     this.explored = new Uint8Array(this.maze.tileCols * this.maze.tileRows);
-    this.revealAt = new Float32Array(this.maze.tileCols * this.maze.tileRows).fill(-10);
     this.visible = new Uint8Array(this.maze.tileCols * this.maze.tileRows);
     this.exploredCount = 0;
     this.fogEnabled = true;
+    this.fogKey = '';
     this.particles = [];
-    this.floaters = []; // rising "+1" texts
+    this.floaters = [];
     this.winAt = 0;
     this.newBest = false;
     this.bumpCooldown = 0;
@@ -85,7 +88,6 @@ export class World {
     this.autoPath = null;
     this.autoIndex = 0;
     this.updateFog(true);
-    this.snapCamera();
   }
 
   startLevel(levelIndex) {
@@ -94,15 +96,12 @@ export class World {
   }
 
   toTitle() {
-    this.loadLevel(2);
+    this.loadLevel(4);
     this.screen = SCREEN_TITLE;
     this.fogEnabled = false;
   }
 
-  get parTime() {
-    // A brisk clean run along the solution, with room for a couple of wrong turns.
-    return this.maze.solutionSteps / 2.6;
-  }
+  get parTime() { return this.maze.solutionSteps / 2.6; }
 
   get stars() {
     if (this.runTime <= this.parTime) return 3;
@@ -115,10 +114,63 @@ export class World {
     return Math.round((this.exploredCount / total) * 100);
   }
 
-  /**
-   * One fixed step. `input` is {x, y} in [-1, 1] plus sprint; the world slides the
-   * explorer along hedges, counts steps and treasure, lifts the fog and watches the gate.
-   */
+  isUnlocked(levelIndex) {
+    return levelIndex === 0 || Boolean(this.best[String(levelIndex - 1)]);
+  }
+
+  challengeStatus(finished = false) {
+    const ch = this.level.challenge;
+    const base = { type: ch.type, state: 'active' };
+    switch (ch.type) {
+      case 'time': {
+        const target = this.parTime * ch.factor;
+        return { ...base, label: `Selesai ≤ ${formatTime(target)}`,
+          progress: `${formatTime(this.runTime)} / ${formatTime(target)}`,
+          state: this.runTime > target ? 'failed' : finished ? 'done' : 'active' };
+      }
+      case 'coins': {
+        const total = this.maze.coins.length;
+        return { ...base, label: 'Kumpulkan semua koin', progress: `Koin ${this.coinsGot}/${total}`,
+          state: this.coinsGot >= total ? 'done' : finished ? 'failed' : 'active' };
+      }
+      case 'gems': {
+        const total = this.maze.gems.length;
+        return { ...base, label: 'Kumpulkan semua permata', progress: `Permata ${this.gemsGot}/${total}`,
+          state: this.gemsGot >= total ? 'done' : finished ? 'failed' : 'active' };
+      }
+      case 'steps': {
+        const target = Math.round(this.maze.solutionSteps * ch.factor);
+        return { ...base, label: `Langkah ≤ ${target}`, progress: `Langkah ${this.steps}/${target}`,
+          state: this.steps > target ? 'failed' : finished ? 'done' : 'active' };
+      }
+      case 'explore': {
+        const pct = this.exploredPercent;
+        return { ...base, label: `Jelajahi peta ≥ ${ch.percent}%`, progress: `Peta ${pct}%/${ch.percent}%`,
+          state: pct >= ch.percent ? 'done' : finished ? 'failed' : 'active' };
+      }
+      case 'bumps': {
+        return { ...base, label: `Tabrakan ≤ ${ch.max}`, progress: `Tabrakan ${this.bumps}/${ch.max}`,
+          state: this.bumps > ch.max ? 'failed' : finished ? 'done' : 'active' };
+      }
+      case 'fog': {
+        return { ...base, label: 'Selesai dalam kabut pekat',
+          progress: finished ? 'Kabut ditembus!' : 'Kabut pekat aktif',
+          state: finished ? 'done' : 'active' };
+      }
+      case 'combo': {
+        const coinTarget = Math.ceil(this.maze.coins.length * ch.coinFrac);
+        const target = this.parTime * ch.factor;
+        const coinsOk = this.coinsGot >= coinTarget;
+        const timeOk = this.runTime <= target;
+        return { ...base, label: `Koin ${coinTarget} + waktu ≤ ${formatTime(target)}`,
+          progress: `Koin ${this.coinsGot}/${coinTarget} · ${formatTime(this.runTime)}/${formatTime(target)}`,
+          state: !timeOk ? 'failed' : finished ? (coinsOk ? 'done' : 'failed') : 'active' };
+      }
+      default:
+        return { ...base, label: '', progress: '' };
+    }
+  }
+
   step(dt, input) {
     this.time += dt;
     this.updateParticles(dt);
@@ -135,7 +187,6 @@ export class World {
       wantY = input.y * scale * speed;
       if (!this.started) this.started = true;
     }
-    // Ease velocity so starts and stops feel alive, never floaty.
     const blend = 1 - Math.exp(-dt * 14);
     p.vx += (wantX - p.vx) * blend;
     p.vy += (wantY - p.vy) * blend;
@@ -146,23 +197,28 @@ export class World {
     this.moveAxis(0, p.vy * dt);
     const moved = Math.hypot(p.x - beforeX, p.y - beforeY);
     p.moving = moved > dt * 0.4;
+    p.speedNow = dt > 0 ? moved / dt : 0;
     if (p.moving) {
       p.walkCycle += moved * 2.6;
-      if (Math.abs(p.vx) > 0.4) p.facing = p.vx > 0 ? 1 : -1;
+      // Heading eases toward travel direction (shortest arc).
+      const target = Math.atan2(p.y - beforeY, p.x - beforeX);
+      let diff = target - p.heading;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      p.heading += diff * Math.min(1, dt * 14);
       if (this.time - this.stepSoundAt > 0.24 && !input.silent) {
         this.stepSoundAt = this.time;
         this.events.push('step');
       }
     } else if (mag > 0.01 && this.time > this.bumpCooldown && !input.silent) {
       this.bumpCooldown = this.time + 0.35;
+      this.bumps++;
       this.events.push('bump');
-      // Dust kicked off the hedge face the explorer just walked into.
-      this.burst(p.x + Math.sign(wantX || p.facing) * 0.3, p.y + 0.25, '#d9bc76', 9);
+      this.burst(p.x + Math.cos(p.heading) * 0.35, p.y + Math.sin(p.heading) * 0.35, '#d9bc76', 9);
     }
 
     if (this.started) this.runTime += dt;
 
-    // Steps are counted in maze cells, the unit the run is judged by.
     const cellX = Math.floor((p.x - 0.5) / 2);
     const cellY = Math.floor((p.y - 0.5) / 2);
     if ((cellX !== p.cellX || cellY !== p.cellY) && cellX >= 0 && cellY >= 0 && cellX < this.maze.cols && cellY < this.maze.rows) {
@@ -173,7 +229,6 @@ export class World {
 
     this.collectTreasure();
     this.updateFog(false);
-    this.followCamera(dt);
 
     const exit = cellCentre(this.maze.exit);
     if (Math.hypot(p.x - exit.x, p.y - exit.y) < 0.62) this.win();
@@ -192,7 +247,6 @@ export class World {
     for (let ty = minTy; ty <= maxTy; ty++) {
       for (let tx = minTx; tx <= maxTx; tx++) {
         if (!this.maze.isSolid(tx, ty)) continue;
-        // Closest point of the solid tile to the player's centre.
         const cx = Math.max(tx, Math.min(p.x, tx + 1));
         const cy = Math.max(ty, Math.min(p.y, ty + 1));
         const ox = p.x - cx;
@@ -223,7 +277,7 @@ export class World {
         if (kind === 'coin') this.coinsGot++;
         else this.gemsGot++;
         this.events.push(kind);
-        this.burst(c.x, c.y, kind === 'coin' ? '#ffd93d' : '#67e8f9', kind === 'coin' ? 10 : 18);
+        this.burst(c.x, c.y, kind === 'coin' ? '#ffd93d' : '#67e8f9', kind === 'coin' ? 12 : 20);
         this.floaters.push({ x: c.x, y: c.y - 0.4, text: kind === 'coin' ? '+1 Koin' : '+1 Permata', born: this.time });
       }
     };
@@ -231,10 +285,6 @@ export class World {
     grab(this.maze.gems, 'gem');
   }
 
-  /**
-   * Fog of war: tiles inside the view radius with a clear line of sight are lit; every
-   * tile ever lit stays on the map as dim memory. This is the map filling as you go.
-   */
   updateFog(force) {
     if (!this.fogEnabled) return;
     const p = this.player;
@@ -243,7 +293,7 @@ export class World {
     this.fogKey = key;
     const { tileCols, tileRows } = this.maze;
     this.visible.fill(0);
-    const radius = VIEW_RADIUS;
+    const radius = this.viewRadius;
     const minTx = Math.max(0, Math.floor(p.x - radius));
     const maxTx = Math.min(tileCols - 1, Math.ceil(p.x + radius));
     const minTy = Math.max(0, Math.floor(p.y - radius));
@@ -260,11 +310,9 @@ export class World {
         if (!this.explored[id]) {
           this.explored[id] = 1;
           this.exploredCount++;
-          this.revealAt[id] = this.time;
         }
       }
     }
-    // Hedge faces bordering lit tiles are seen too, so corridors read as walls, not voids.
     const faces = [];
     for (let ty = minTy; ty <= maxTy; ty++) {
       for (let tx = minTx; tx <= maxTx; tx++) {
@@ -283,7 +331,6 @@ export class World {
       if (!this.explored[id]) {
         this.explored[id] = 1;
         this.exploredCount++;
-        this.revealAt[id] = this.time;
       }
     }
   }
@@ -293,24 +340,12 @@ export class World {
     const samples = Math.max(2, Math.ceil(dist / 0.32));
     for (let i = 1; i < samples; i++) {
       const t = i / samples;
+      if (t > 0.86) break;
       const x = x0 + (x1 - x0) * t;
       const y = y0 + (y1 - y0) * t;
-      // The last stretch may enter the target tile itself (a hedge face you can see).
-      if (t > 0.86) break;
       if (this.maze.isSolid(Math.floor(x), Math.floor(y))) return false;
     }
     return true;
-  }
-
-  snapCamera() {
-    this.camera.x = this.player.x;
-    this.camera.y = this.player.y;
-  }
-
-  followCamera(dt) {
-    const blend = 1 - Math.exp(-dt * 5.5);
-    this.camera.x += (this.player.x - this.camera.x) * blend;
-    this.camera.y += (this.player.y - this.camera.y) * blend;
   }
 
   burst(x, y, color, count) {
@@ -318,10 +353,11 @@ export class World {
       const angle = Math.random() * Math.PI * 2;
       const speed = 1.2 + Math.random() * 2.6;
       this.particles.push({
-        x,
-        y,
+        x, y,
         vx: Math.cos(angle) * speed,
         vy: Math.sin(angle) * speed - 1.4,
+        vz: 1.5 + Math.random() * 2.2,
+        z: 0.5,
         born: this.time,
         life: 0.55 + Math.random() * 0.4,
         color,
@@ -334,14 +370,16 @@ export class World {
     const colors = ['#ffd93d', '#ff6b9d', '#34d399', '#38bdf8', '#fb923c', '#a78bfa'];
     for (let i = 0; i < 160; i++) {
       this.particles.push({
-        x: this.player.x + (Math.random() - 0.5) * 16,
-        y: this.player.y - 6 - Math.random() * 5,
-        vx: (Math.random() - 0.5) * 1.6,
-        vy: 1.6 + Math.random() * 2.2,
+        x: this.player.x + (Math.random() - 0.5) * 14,
+        y: this.player.y + (Math.random() - 0.5) * 14,
+        vx: (Math.random() - 0.5) * 1.2,
+        vy: (Math.random() - 0.5) * 1.2,
+        vz: -0.6 - Math.random() * 1.2,
+        z: 4 + Math.random() * 4,
         born: this.time,
         life: 2.6 + Math.random() * 1.6,
         color: colors[i % colors.length],
-        size: 0.07 + Math.random() * 0.08,
+        size: 0.08 + Math.random() * 0.09,
         confetti: true,
         spin: Math.random() * Math.PI * 2,
       });
@@ -353,8 +391,9 @@ export class World {
     for (const pt of this.particles) {
       pt.x += pt.vx * dt;
       pt.y += pt.vy * dt;
-      if (!pt.confetti) pt.vy += 5.5 * dt;
-      else pt.spin += dt * 6;
+      if (!pt.confetti) pt.vz -= 6.5 * dt;
+      pt.z = Math.max(0.05, (pt.z ?? 0.5) + (pt.vz ?? 0) * dt);
+      if (pt.confetti) pt.spin += dt * 6;
     }
     this.floaters = this.floaters.filter((f) => this.time - f.born < 1.1);
   }
@@ -365,16 +404,20 @@ export class World {
     this.winAt = this.time;
     this.events.push('win');
     this.confetti();
+    this.challengeDone = this.challengeStatus(true).state === 'done';
     const key = String(this.levelIndex);
     const previous = this.best[key];
     this.newBest = !previous || this.runTime < previous.time;
+    const challenge = Boolean(previous?.challenge) || this.challengeDone;
     if (this.newBest) {
-      this.best[key] = { time: this.runTime, steps: this.steps, coins: this.coinsGot, gems: this.gemsGot };
-      saveBest(this.best);
+      this.best[key] = { time: this.runTime, steps: this.steps, coins: this.coinsGot, gems: this.gemsGot, challenge };
+    } else if (challenge && !previous.challenge) {
+      this.best[key] = { ...previous, challenge: true };
     }
+    this.best._v = 2;
+    saveBest(this.best);
   }
 
-  /** Steering input that walks the solution path — used to stage screenshots honestly. */
   autopilotInput() {
     if (!this.autoPath) {
       this.autoPath = findPath(this.maze, { x: this.player.cellX, y: this.player.cellY }, this.maze.exit)

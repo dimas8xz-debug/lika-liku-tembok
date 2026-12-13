@@ -1,6 +1,5 @@
-// Deterministic randomness: a mulberry32 stream for maze generation (the same seed always
-// builds the same island, which the screenshot scenes rely on) and a stateless hash for
-// per-tile decoration, so speckles and flowers never shimmer between frames.
+// Deterministic randomness: mulberry32 for maze generation (same seed, same island —
+// the screenshot scenes rely on it) and a stateless hash for per-tile decoration.
 
 export function makeRng(seed) {
   let a = (seed >>> 0) || 1;
@@ -13,7 +12,6 @@ export function makeRng(seed) {
   };
 }
 
-/** Stable pseudo-random in [0, 1) for a tile coordinate and a salt. */
 export function tileHash(x, y, salt = 0) {
   let h = Math.imul(x + 1, 374761393) ^ Math.imul(y + 1, 668265263) ^ Math.imul(salt + 1, 1440662683);
   h = Math.imul(h ^ (h >>> 13), 1274126177);

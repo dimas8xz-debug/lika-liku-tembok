@@ -1,14 +1,16 @@
-// Lika Liku Tembok — an original top-down maze game across the Indonesian archipelago
-// (Node 22, standard library only): the game is this directory's game/ folder, plain static
-// files a desktop browser loads offline (game/index.html and its ES modules, no library and
-// no network request), and the program hands it in. It copies game/ and screenshots/ from
-// beside this file to /output and writes /output/dossier.json, the summary the judge reads,
-// with the vendored make.fun library. Five island mazes grow from Bali to Papua: the maze is
-// visible, the golden split gate marks the way out with a beacon of light, fog lifts and the
-// corner map fills in as you explore, and every run is timed and counted (clock, steps,
-// coins, best times). WASD or arrows to walk, Shift to sprint, hold the mouse to steer,
-// R to restart, P to pause. Put your 3 or 4 PNG or JPEG screenshots in screenshots/ (the
-// first by name is the cover) and run it.
+// Lika Liku Tembok 3D — an original 3D maze game across the Indonesian archipelago
+// (Node 22, standard library only): the game is this directory's game/ folder, plain
+// static files a desktop browser loads offline (game/index.html, its ES modules and a
+// vendored Three.js under game/vendor/, no network request), and the program hands it
+// in. It copies game/ and screenshots/ from beside this file to /output and writes
+// /output/dossier.json, the summary the judge reads, with the vendored make.fun
+// library. Ten island mazes grow from Bali to Papua, each with its own palette and
+// challenge: the hedge maze is visible in 3D, the golden split gate marks the way out
+// with a pillar of light, fog lifts and the corner map fills in as you explore, and
+// every run is timed and counted (clock, steps, coins, gems, best times). WASD or
+// arrows walk the chibi explorer (camera-relative), Shift sprints, drag orbits the
+// camera, wheel zooms, R restarts, P pauses, M mutes. Put your 3 or 4 PNG or JPEG
+// screenshots in screenshots/ (the first by name is the cover) and run it.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
@@ -45,7 +47,6 @@ try {
     join(out, 'dossier.json'),
     buildDossier(out, caps),
   );
-  console.log(`Lika Liku Tembok: dossier written to ${join(out, 'dossier.json')}`);
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The

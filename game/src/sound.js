@@ -1,6 +1,5 @@
-// Tiny WebAudio sound effects, synthesised on the fly — no audio files, nothing to load.
-// The context is created on the first user gesture (browser autoplay rules); until then
-// every cue is a no-op. M toggles mute.
+// Tiny WebAudio sound effects, synthesised on the fly — no audio files.
+// Context is created on the first user gesture; until then cues are no-ops. M mutes.
 
 let ctx = null;
 let muted = false;
